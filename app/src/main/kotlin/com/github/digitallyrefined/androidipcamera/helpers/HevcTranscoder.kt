@@ -2,9 +2,12 @@ package com.github.digitallyrefined.androidipcamera.helpers
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.transformer.Composition
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.Transformer
@@ -18,14 +21,10 @@ import java.util.concurrent.TimeUnit
  * Design intent: the live streaming pipeline (RTSP / MJPEG / browser H.264 playback) is left
  * completely untouched. Recordings are still produced by the shared H.264 hardware encoder
  * exactly as before; only after a clip is finalized do we transcode that finished file from
- * AVC to HEVC. This keeps the (fragile,高热-sensitive) live camera path stable while still
- * delivering HEVC files on disk — HEVC gives roughly 40-50% smaller files at the same quality,
- * which matters for 24/7 storage.
+ * AVC to HEVC. This keeps the live camera path stable while still delivering HEVC files on disk.
  *
  * The transcode is done with Jetpack Media3 [Transformer], which uses the device hardware
- * codecs and is the officially supported way to export HEVC. It is synchronous from the
- * caller's point of view (blocking up to [TIMEOUT_MS]) so it can be run from a background
- * thread and report success/failure deterministically.
+ * codecs and is the officially supported way to export HEVC.
  */
 object HevcTranscoder {
     private const val TAG = "HevcTranscoder"
@@ -76,44 +75,61 @@ object HevcTranscoder {
         }
     }
 
-    /** Runs Media3 Transformer on two plain files and blocks until it completes. */
+    /**
+     * Runs Media3 Transformer on two plain files and blocks until it completes.
+     *
+     * Transformer must be created AND started on the same thread (its "application thread"),
+     * and its listener callbacks are delivered on that thread's Looper. So we build/start it
+     * on the main thread and block this worker thread on [latch] — the main thread stays free
+     * to deliver the completion callback, avoiding a deadlock.
+     */
     private fun transcodeFile(context: Context, input: File, output: File): Boolean {
         val latch = CountDownLatch(1)
         var succeeded = false
         var failure: ExportException? = null
+        var startError: Exception? = null
+        var transformerRef: Transformer? = null
 
-        val transformer = Transformer.Builder(context)
-            .setVideoMimeType(MimeTypes.VIDEO_H265)
-            .addListener(object : Transformer.Listener {
-                override fun onCompleted(composition: androidx.media3.transformer.Composition,
-                                         exportResult: ExportResult) {
-                    succeeded = true
-                    latch.countDown()
-                }
+        val mainHandler = Handler(Looper.getMainLooper())
+        mainHandler.post {
+            try {
+                val transformer = Transformer.Builder(context)
+                    .setVideoMimeType(MimeTypes.VIDEO_H265)
+                    .addListener(object : Transformer.Listener {
+                        override fun onCompleted(composition: Composition,
+                                                 exportResult: ExportResult) {
+                            succeeded = true
+                            latch.countDown()
+                        }
 
-                override fun onError(composition: androidx.media3.transformer.Composition,
-                                     exportResult: ExportResult,
-                                     exportException: ExportException) {
-                    failure = exportException
-                    latch.countDown()
-                }
-            })
-            .build()
-
-        try {
-            transformer.start(MediaItem.fromUri(Uri.fromFile(input)), output.absolutePath)
-            if (!latch.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-                Log.w(TAG, "transcode: timeout")
-                transformer.cancel()
-                return false
+                        override fun onError(composition: Composition,
+                                             exportResult: ExportResult,
+                                             exportException: ExportException) {
+                            failure = exportException
+                            latch.countDown()
+                        }
+                    })
+                    .build()
+                transformerRef = transformer
+                transformer.start(MediaItem.fromUri(Uri.fromFile(input)), output.absolutePath)
+            } catch (e: Exception) {
+                startError = e
+                latch.countDown()
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "transcode: start failed: ${e.message}")
-            return false
-        } finally {
-            transformer.release()
         }
 
+        val finished = latch.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        if (!finished) {
+            Log.w(TAG, "transcode: timeout, cancelling")
+            mainHandler.post {
+                try { transformerRef?.cancel() } catch (_: Exception) {}
+            }
+            return false
+        }
+        if (startError != null) {
+            Log.w(TAG, "transcode: start failed: ${startError?.message}")
+            return false
+        }
         if (!succeeded) {
             Log.w(TAG, "transcode: encoder error: $failure")
         }
