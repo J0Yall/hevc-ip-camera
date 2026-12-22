@@ -1,0 +1,79 @@
+name: Build HEVC IP Camera APK
+
+# One-click build that produces an installable APK with the HEVC recording patch.
+# Trigger manually from the Actions tab. The finished APK is attached to the run
+# as an artifact (and, on tag pushes, to a GitHub Release).
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'hevc-*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build debug-signed APK (HEVC build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+
+      - name: Install SDK components
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+
+      - name: Install Rust Android targets
+        # The OpenTunnel JNI library is built from Rust. GitHub runners ship rustup;
+        # add the two Android targets pinned in rust-toolchain.toml.
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+
+      - name: Route Maven Central through Google mirror
+        run: |
+          gradle_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$gradle_home/init.d"
+          cp .github/gradle/maven-central-mirror.gradle "$gradle_home/init.d/"
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Build debug APK
+        # assembleDebug uses the default debug keystore, so the APK is installable.
+        # No -PstrictChecks: we want warnings as warnings, not build failures.
+        run: |
+          ./gradlew clean :app:assembleDebug \
+            --no-daemon \
+            --max-workers=2 \
+            -Dorg.gradle.parallel=false
+
+      - name: Collect APKs
+        run: |
+          mkdir -p out
+          find app/build/outputs/apk -name "*.apk" -type f -exec cp {} out/ \;
+          ls -lh out/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: hevc-ip-camera-apk
+          path: out/*.apk
+          retention-days: 90
+
+      - name: Publish to Release (on hevc-* tags)
+        if: startsWith(github.ref, 'refs/tags/hevc-')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*.apk
